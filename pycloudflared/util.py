@@ -19,23 +19,24 @@ with download_url_file.open("rb") as f:
     download_url = tomllib.load(f)
 
 
+# Map OS-reported machine names to the keys used in download_url.toml.
+_MACHINE_ALIASES: dict[str, str] = {
+    "aarch64": "arm64",   # Linux ARM 64-bit → same binary as macOS arm64
+    "amd64": "x86_64",    # Windows/some Linux → normalise to x86_64
+}
+
+
 @dataclass
 class Info:
     system: str
     machine: str
-
-    # Map OS-reported machine names to the keys used in download_url.toml.
-    _MACHINE_ALIASES: dict[str, str] = {
-        "aarch64": "arm64",   # Linux ARM 64-bit → same binary as macOS arm64
-        "amd64": "x86_64",    # Windows/some Linux → normalise to x86_64
-    }
 
     def __post_init__(self):
         self.system = self.system.lower()
         self.machine = self.machine.lower()
 
         # Normalise aliases before the TOML lookup.
-        self.machine = self._MACHINE_ALIASES.get(self.machine, self.machine)
+        self.machine = _MACHINE_ALIASES.get(self.machine, self.machine)
 
         if self.system not in download_url:
             msg = f"{self.system!r} is not supported."
