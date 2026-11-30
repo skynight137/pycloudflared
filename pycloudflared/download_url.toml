@@ -1,0 +1,50 @@
+# Machine name -> cloudflared download URL, per OS.
+#
+# This file is the single source of truth for the mapping. Keys are the
+# raw, lowercased values of platform.machine(), so variants that report
+# a different name for the same binary get their own entry pointing at
+# the same URL (TOML has no anchors/aliases, so the URL is duplicated
+# explicitly): aarch64 -> arm64, amd64 -> x86_64. Keep aliases next to
+# their canonical entry so drift is visible in one place.
+
+[windows]
+[windows.amd64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+
+[windows.x86]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-386.exe"
+
+[linux]
+[linux.x86_64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+
+[linux.amd64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+
+[linux.i386]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-386"
+
+[linux.arm]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm"
+
+[linux.arm64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
+
+[linux.aarch64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
+
+[linux.aarch]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
+
+[darwin]
+[darwin.x86_64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz"
+
+[darwin.amd64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz"
+
+[darwin.arm64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz"
+
+[darwin.aarch64]
+url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz"
