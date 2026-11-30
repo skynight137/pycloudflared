@@ -1,5 +1,5 @@
 from .__version__ import __version__
-from .tunnel import Tunnel, TunnelInfo, try_cloudflare
+from .tunnel import Tunnel, TunnelInfo
 from .util import remove_executable
 
 __all__ = [
@@ -7,5 +7,4 @@ __all__ = [
     "TunnelInfo",
     "__version__",
     "remove_executable",
-    "try_cloudflare",
 ]

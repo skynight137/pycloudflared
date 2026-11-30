@@ -17,15 +17,16 @@ pycloudflared --help
 ```
 
 
-### try_cloudflared
+### try_cloudflare (no token)
 
 ```py
-from pycloudflared import try_cloudflare
+from pycloudflared import Tunnel
 
-try_cloudflare(port=7860)
+Tunnel()(port=7860)
 ```
 
-A simple function to run trycloudflare within python.
+A simple way to run trycloudflare within python. `Tunnel` with no
+token (`token=None`) is a try-cloudflare tunnel.
 
 ### tunnel (named tunnel)
 

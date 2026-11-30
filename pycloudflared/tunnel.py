@@ -292,8 +292,3 @@ class Tunnel:
         else:
             msg = f"port {port!r} is not running."
             raise ValueError(msg)
-
-
-# Anonymous try-cloudflare tunnel (token=None). For a named tunnel,
-# construct your own: Tunnel(token="<token>")().
-try_cloudflare = Tunnel()
