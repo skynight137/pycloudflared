@@ -1,14 +1,10 @@
 from .__version__ import __version__
-from .try_cloudflare import try_cloudflare
-from .tunnel import NamedTunnel, Tunnel, resolve_tunnel_token, tunnel
+from .tunnel import Tunnel, TunnelInfo
 from .util import remove_executable
 
 __all__ = [
-    "NamedTunnel",
     "Tunnel",
+    "TunnelInfo",
     "__version__",
     "remove_executable",
-    "resolve_tunnel_token",
-    "try_cloudflare",
-    "tunnel",
 ]

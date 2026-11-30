@@ -17,40 +17,36 @@ pycloudflared --help
 ```
 
 
-### try_cloudflared
+### try_cloudflare (no token)
 
 ```py
-from pycloudflared import try_cloudflare
+from pycloudflared import Tunnel
 
-try_cloudflare(port=7860)
+t = Tunnel(port=7860)
+info = t.run()          # info.tunnel = "https://<random>.trycloudflare.com"
+t.terminate()
 ```
 
-A simple function to run trycloudflare within python.
+A simple way to run trycloudflare within python. `Tunnel` with no
+token (`token=None`) is a try-cloudflare tunnel.
 
 ### tunnel (named tunnel)
 
 Run a named tunnel with your own token (from the Cloudflare Zero Trust
-dashboard: Networks > Tunnels). The token is read from the
-`tunnel_token` argument, or from the `CLOUDFLARED_TUNNEL_TOKEN`
-environment variable.
+dashboard: Networks > Tunnels). The token is passed explicitly to
+`Tunnel`; there is no environment-variable fallback. `Tunnel` with
+no token (`token=None`) is a try-cloudflare tunnel instead — see
+above.
 
 ```py
-from pycloudflared import tunnel
+from pycloudflared import Tunnel
 
-tunnel(tunnel_token="<YOUR_TOKEN>")
+t = Tunnel(token="<YOUR_TOKEN>")
+info = t.run()          # info.hostname = "test.0x499.my.id"
+t.terminate()
 ```
 
-Or with the token in the environment:
-
-```sh
-export CLOUDFLARED_TUNNEL_TOKEN=<YOUR_TOKEN>
-```
-
-```py
-from pycloudflared import tunnel
-
-tunnel()
-```
-
-The tunnel hostname is configured dashboard-side. Stop the tunnel with
-`tunnel.terminate()`.
+The tunnel hostname is configured dashboard-side. The token itself
+does not contain it — `run()` reads the hostname back from
+cloudflared's log and returns it as `info.hostname` (and
+`info.tunnel` = `https://<hostname>`).
