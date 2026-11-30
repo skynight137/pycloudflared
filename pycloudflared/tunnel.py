@@ -12,113 +12,130 @@ url_pattern = re.compile(r"(?P<url>https?://\S+\.trycloudflare\.com)")
 metrics_pattern = re.compile(r"(?P<url>127\.0\.0\.1:\d+/metrics)")
 
 # cloudflared logs this once a named tunnel connection is established.
-# The token itself is never printed, logged, or included in any message.
 _registered_pattern = re.compile(r"Registered tunnel connection")
 _metrics_pattern = re.compile(r"(?P<url>127\.0\.0\.1:\d+/metrics)")
+# The ingress-config line carries the dashboard hostname(s), e.g.
+# config="{\"ingress\":[{\"hostname\":\"test.0x499.my.id\", ...}]}"
+# The tunnel token itself does NOT contain the hostname — it only
+# carries account id, tunnel id and secret — so the hostname is read
+# back from cloudflared's log. The token is never printed, logged,
+# or included in any message.
+_hostname_pattern = re.compile(r'hostname\\*":\\*"([^"\\]+)')
 
 
 class TunnelInfo(NamedTuple):
     """A running cloudflared tunnel."""
 
-    tunnel: str  # public URL for try-cloudflare; "" for a named tunnel
-    metrics: str
+    tunnel: str  # public URL (try-cloudflare URL, or https://<hostname> for named)
+    metrics: str  # metrics URL ("" when no metrics port was given)
     process: subprocess.Popen
+    hostname: str  # public hostname (trycloudflare host, or named tunnel hostname)
 
 
 class Tunnel:
     """
     Run a cloudflared tunnel.
 
-    One class for both tunnel kinds — the only difference is the token:
+    All configuration lives in the constructor; ``run()`` starts the
+    tunnel and ``terminate()`` stops it. One instance manages one
+    tunnel.
 
-    - ``Tunnel()`` / ``Tunnel(token=None)``: anonymous trycloudflare
-      tunnel (``cloudflared tunnel --url``). Needs a local ``port``
-      to expose; returns the random ``*.trycloudflare.com`` URL.
+    - ``Tunnel(port=7860)``: anonymous try-cloudflare tunnel
+      (``cloudflared tunnel --url``). Needs a local ``port`` to
+      expose; returns the random ``*.trycloudflare.com`` URL.
     - ``Tunnel(token="<token>")``: named tunnel (``cloudflared tunnel
       run --token``). The token comes from the Cloudflare Zero Trust
       dashboard (Networks > Tunnels); the public hostname is
-      configured dashboard-side, so no port is needed.
+      configured dashboard-side, so no port is needed. The hostname
+      is read back from cloudflared's log and returned as
+      ``TunnelInfo.hostname`` (and ``tunnel`` = ``https://<hostname>``).
 
     There is no environment-variable fallback for the token — pass it
     explicitly. The token is never printed, logged, or included in any
     message.
     """
 
-    def __init__(self, token: str | None = None) -> None:
-        self.token = token
-        self._running_try: dict[int, TunnelInfo] = {}
-        self._running_named: TunnelInfo | None = None
-
-    def __call__(
+    def __init__(
         self,
+        token: str | None = None,
         port: int | str | None = None,
         metrics_port: int | str | None = None,
         verbose: bool = True,
-    ) -> TunnelInfo:
-        """
-        Launch the tunnel.
+    ) -> None:
+        self.token = token
+        self.port = int(port) if port is not None else None
+        self.metrics_port = metrics_port
+        self.verbose = verbose
+        self._info: TunnelInfo | None = None
 
-        Parameters
-        ----------
-        port : int | str | None, optional, default None
-            Local port to expose. Required when ``token`` is None
-            (try-cloudflare); ignored for a named tunnel.
-        metrics_port : int | str | None, optional, default None
-            Port to launch the metrics server on. If None, no metrics
-            server is started.
-        verbose : bool, default True
-            Print a short note once the tunnel is up.
+    def run(self) -> TunnelInfo:
+        """
+        Start the tunnel (returns the running one if already started).
 
         Returns
         -------
         TunnelInfo (NamedTuple)
-            tunnel: str, public URL ("" for a named tunnel)
+            tunnel: str, public URL ("" for a named tunnel whose
+                hostname was not found in cloudflared's log)
             metrics: str, metrics url ("" when no metrics port was given)
             process: subprocess.Popen, cloudflared process Popen object
+            hostname: str, public hostname ("" when unknown)
 
         Raises
         ------
         ValueError
-            When ``token`` is None and no ``port`` is given.
+            When ``token`` is None and no ``port`` was given.
         RuntimeError
             When cloudflared fails to start or the tunnel never registers.
         """
+        if self._info is not None:
+            if self.verbose:
+                self._print(self._info)
+            return self._info
         if self.token is None:
-            if port is None:
+            if self.port is None:
                 msg = "port is required for a try-cloudflare tunnel (token=None)"
                 raise ValueError(msg)
-            return self._run_try_cloudflare(port, metrics_port, verbose)
-        return self._run_named(metrics_port, verbose)
+            self._info = self._run_try_cloudflare()
+        else:
+            self._info = self._run_named()
+        if self.verbose:
+            self._print(self._info)
+        return self._info
+
+    def terminate(self) -> None:
+        """
+        Stop the running tunnel.
+
+        Raises
+        ------
+        ValueError
+            When no tunnel is running.
+        """
+        if self._info is None:
+            msg = "no tunnel is running."
+            raise ValueError(msg)
+        self._info.process.terminate()
+        atexit.unregister(self._info.process.terminate)
+        self._info = None
 
     # -- try-cloudflare (token=None) ------------------------------------
-    def _run_try_cloudflare(
-        self,
-        port: int | str,
-        metrics_port: int | str | None,
-        verbose: bool,
-    ) -> TunnelInfo:
+    def _run_try_cloudflare(self) -> TunnelInfo:
         info = get_info()
         if not Path(info.executable).exists():
             download(info)
-
-        port = int(port)
-        if port in self._running_try:
-            urls = self._running_try[port]
-            if verbose:
-                self._print(urls.tunnel, urls.metrics)
-            return urls
 
         args = [
             info.executable,
             "tunnel",
             "--url",
-            f"http://127.0.0.1:{port}",
+            f"http://127.0.0.1:{self.port}",
         ]
 
-        if metrics_port is not None:
+        if self.metrics_port is not None:
             args += [
                 "--metrics",
-                f"127.0.0.1:{metrics_port}",
+                f"127.0.0.1:{self.metrics_port}",
             ]
 
         cloudflared = subprocess.Popen(  # noqa: S603
@@ -150,24 +167,11 @@ class Tunnel:
             msg = "Cloudflared failed to start"
             raise RuntimeError(msg)
 
-        urls = TunnelInfo(tunnel_url, metrics_url, cloudflared)
-        if verbose:
-            self._print(urls.tunnel, urls.metrics)
-
-        self._running_try[port] = urls
-        return urls
+        hostname = tunnel_url.split("://", 1)[-1] if tunnel_url else ""
+        return TunnelInfo(tunnel_url, metrics_url, cloudflared, hostname)
 
     # -- named tunnel (token given) --------------------------------------
-    def _run_named(
-        self,
-        metrics_port: int | str | None,
-        verbose: bool,
-    ) -> TunnelInfo:
-        if self._running_named is not None:
-            if verbose:
-                self._print(self._running_named.tunnel, self._running_named.metrics)
-            return self._running_named
-
+    def _run_named(self) -> TunnelInfo:
         info = get_info()
         if not Path(info.executable).exists():
             download(info)
@@ -181,10 +185,10 @@ class Tunnel:
             self.token,
         ]
 
-        if metrics_port is not None:
+        if self.metrics_port is not None:
             args += [
                 "--metrics",
-                f"127.0.0.1:{metrics_port}",
+                f"127.0.0.1:{self.metrics_port}",
             ]
 
         cloudflared = subprocess.Popen(  # noqa: S603
@@ -197,30 +201,28 @@ class Tunnel:
         atexit.register(cloudflared.terminate)
 
         try:
-            metrics_url = self._wait_for_registration(cloudflared, metrics_port)
+            metrics_url, hostname = self._wait_for_registration(cloudflared)
         except RuntimeError:
             cloudflared.terminate()
             atexit.unregister(cloudflared.terminate)
             raise
 
-        running = TunnelInfo("", metrics_url, cloudflared)
-        if verbose:
-            self._print(running.tunnel, running.metrics)
-        self._running_named = running
-        return running
+        tunnel_url = f"https://{hostname}" if hostname else ""
+        return TunnelInfo(tunnel_url, metrics_url, cloudflared, hostname)
 
-    @staticmethod
     def _wait_for_registration(
+        self,
         cloudflared: subprocess.Popen,
-        metrics_port: int | str | None,
-    ) -> str:
+    ) -> tuple[str, str]:
         """
         Read cloudflared stderr until the tunnel registers.
 
         Returns
         -------
-        str
-            Metrics url ("" when no metrics port was given).
+        (metrics_url, hostname)
+            Metrics url ("" when no metrics port was given) and the
+            dashboard hostname parsed from the ingress-config line
+            ("" when it was not seen).
 
         Raises
         ------
@@ -229,7 +231,13 @@ class Tunnel:
         """
         registered = False
         metrics_url = ""
-        # Scan up to 50 stderr lines for the registration + metrics URL.
+        hostname = ""
+        lines_after_reg = 0
+        # Scan up to 50 stderr lines for the registration, metrics URL
+        # and hostname. The ingress-config line (with the hostname)
+        # usually arrives a couple of lines after the first
+        # registration, so after registering we keep reading a few
+        # more lines for it before stopping.
         for _ in range(50):
             if cloudflared.poll() is not None:
                 break
@@ -239,56 +247,29 @@ class Tunnel:
             metric_match = _metrics_pattern.search(line)
             if metric_match:
                 metrics_url = "http://" + metric_match.group("url")
-            if registered and (metrics_port is None or metrics_url):
-                break
+            if not hostname:
+                host_match = _hostname_pattern.search(line)
+                if host_match:
+                    hostname = host_match.group(1)
+            if registered:
+                lines_after_reg += 1
+                if (self.metrics_port is None or metrics_url) and (
+                    hostname or lines_after_reg >= 5
+                ):
+                    break
 
         if not registered:
             msg = "Cloudflared failed to start the named tunnel"
             raise RuntimeError(msg)
-        return metrics_url
+        return metrics_url, hostname
 
     @staticmethod
-    def _print(tunnel_url: str, metrics_url: str) -> None:
-        if tunnel_url:
-            print(f" * Running on {tunnel_url}")  # noqa: T201
+    def _print(info: TunnelInfo) -> None:
+        if info.tunnel:
+            print(f" * Running on {info.tunnel}")  # noqa: T201
+        elif info.hostname:
+            print(f" * Named tunnel running on {info.hostname}")  # noqa: T201
         else:
             print(" * Named tunnel running")  # noqa: T201
-        if metrics_url:
-            print(f" * Traffic stats available on {metrics_url}")  # noqa: T201
-
-    def terminate(self, port: int | str | None = None) -> None:
-        """
-        Terminate a running tunnel.
-
-        Parameters
-        ----------
-        port : int | str | None, optional, default None
-            For a try-cloudflare tunnel (``token`` is None), the port
-            to terminate. For a named tunnel, ignored.
-
-        Raises
-        ------
-        ValueError
-            When no matching tunnel is running.
-        """
-        if self.token is not None:
-            if self._running_named is not None:
-                self._running_named.process.terminate()
-                atexit.unregister(self._running_named.process.terminate)
-                self._running_named = None
-            else:
-                msg = "no named tunnel is running."
-                raise ValueError(msg)
-            return
-
-        if port is None:
-            msg = "port is required to terminate a try-cloudflare tunnel"
-            raise ValueError(msg)
-        port = int(port)
-        if port in self._running_try:
-            self._running_try[port].process.terminate()
-            atexit.unregister(self._running_try[port].process.terminate)
-            del self._running_try[port]
-        else:
-            msg = f"port {port!r} is not running."
-            raise ValueError(msg)
+        if info.metrics:
+            print(f" * Traffic stats available on {info.metrics}")  # noqa: T201

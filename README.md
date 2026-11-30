@@ -22,7 +22,9 @@ pycloudflared --help
 ```py
 from pycloudflared import Tunnel
 
-Tunnel()(port=7860)
+t = Tunnel(port=7860)
+info = t.run()          # info.tunnel = "https://<random>.trycloudflare.com"
+t.terminate()
 ```
 
 A simple way to run trycloudflare within python. `Tunnel` with no
@@ -39,9 +41,12 @@ above.
 ```py
 from pycloudflared import Tunnel
 
-tunnel = Tunnel(token="<YOUR_TOKEN>")
-tunnel()
+t = Tunnel(token="<YOUR_TOKEN>")
+info = t.run()          # info.hostname = "test.0x499.my.id"
+t.terminate()
 ```
 
-The tunnel hostname is configured dashboard-side. Stop the tunnel with
-`tunnel.terminate()`.
+The tunnel hostname is configured dashboard-side. The token itself
+does not contain it — `run()` reads the hostname back from
+cloudflared's log and returns it as `info.hostname` (and
+`info.tunnel` = `https://<hostname>`).
