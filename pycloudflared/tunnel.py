@@ -176,20 +176,27 @@ class Tunnel:
         if not Path(info.executable).exists():
             download(info)
 
-        args = [
-            info.executable,
-            "tunnel",
-            "--no-autoupdate",
-            "run",
-            "--token",
-            self.token,
-        ]
+        # --metrics is a GLOBAL cloudflared flag: it must come before the
+        # `tunnel` subcommand. `cloudflared tunnel run` rejects it in the
+        # subcommand position ("flag provided but not defined: -metrics")
+        # and exits immediately, so the named tunnel never registers.
+        # (The try-cloudflare path uses `tunnel --url`, where --metrics IS
+        # valid after `tunnel` — only `tunnel run` is affected.)
+        args = [info.executable]
 
         if self.metrics_port is not None:
             args += [
                 "--metrics",
                 f"127.0.0.1:{self.metrics_port}",
             ]
+
+        args += [
+            "tunnel",
+            "--no-autoupdate",
+            "run",
+            "--token",
+            self.token,
+        ]
 
         cloudflared = subprocess.Popen(  # noqa: S603
             args,
