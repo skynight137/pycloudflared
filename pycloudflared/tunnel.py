@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import re
 import subprocess
+import threading
+import urllib.request
 from pathlib import Path
 from typing import NamedTuple
 
 from .util import download, get_info
+
+logger = logging.getLogger(__name__)
 
 url_pattern = re.compile(r"(?P<url>https?://\S+\.trycloudflare\.com)")
 metrics_pattern = re.compile(r"(?P<url>127\.0\.0\.1:\d+/metrics)")
@@ -21,6 +26,40 @@ _metrics_pattern = re.compile(r"(?P<url>127\.0\.0\.1:\d+/metrics)")
 # back from cloudflared's log. The token is never printed, logged,
 # or included in any message.
 _hostname_pattern = re.compile(r'hostname\\*":\\*"([^"\\]+)')
+
+# Metrics gauge reporting how many edge connections the tunnel holds.
+# Zero (or an unreachable metrics endpoint) means the tunnel is down
+# even when the process is still alive.
+_ha_connections_pattern = re.compile(
+    r"^cloudflared_tunnel_ha_connections\s+(\d+)",
+    re.MULTILINE,
+)
+
+# Watchdog defaults.
+_WATCHDOG_METRICS_TIMEOUT = 5.0  # seconds for one metrics fetch
+_RESPAWN_MAX_ATTEMPTS = 3  # start attempts per respawn before waiting for the next tick
+_RESPAWN_BACKOFF_BASE = 2.0  # seconds; doubled each attempt, capped at 10s
+_RESPAWN_BACKOFF_CAP = 10.0
+# Extra stderr lines read after the first registration, to catch the
+# ingress-config line carrying the dashboard hostname.
+_REGISTRATION_EXTRA_LINES = 5
+
+
+def _parse_ha_connections(metrics_text: str) -> int:
+    """Extract the ``cloudflared_tunnel_ha_connections`` gauge value."""
+    match = _ha_connections_pattern.search(metrics_text)
+    if match is None:
+        msg = "cloudflared_tunnel_ha_connections gauge not found in metrics"
+        raise ValueError(msg)
+    return int(match.group(1))
+
+
+def _fetch_ha_connections(
+    metrics_url: str, timeout: float = _WATCHDOG_METRICS_TIMEOUT
+) -> int:
+    """Fetch the metrics endpoint and return the HA-connections gauge."""
+    with urllib.request.urlopen(metrics_url, timeout=timeout) as resp:  # noqa: S310
+        return _parse_ha_connections(resp.read().decode("utf-8", "replace"))
 
 
 class TunnelInfo(NamedTuple):
@@ -53,20 +92,39 @@ class Tunnel:
     There is no environment-variable fallback for the token — pass it
     explicitly. The token is never printed, logged, or included in any
     message.
+
+    Auto-restart (on by default): after ``run()`` succeeds, a daemon
+    watchdog thread checks the tunnel every ``check_interval`` seconds
+    — the cloudflared process must be alive, and when a metrics URL
+    is available the ``cloudflared_tunnel_ha_connections`` gauge must
+    be greater than zero. On an unhealthy check the watchdog logs an
+    ERROR with the evidence and respawns the tunnel with the same
+    start method (``_run_named`` for a token, ``_run_try_cloudflare``
+    otherwise), with backoff between attempts. Pass
+    ``auto_restart=False`` to opt out. ``terminate()`` stops the
+    watchdog first, so a deliberate stop never respawns. The checker
+    logs through the ``pycloudflared.tunnel`` logger.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 — config object; all params are independent knobs
         self,
         token: str | None = None,
         port: int | str | None = None,
         metrics_port: int | str | None = None,
         verbose: bool = True,
+        *,
+        auto_restart: bool = True,
+        check_interval: float = 30.0,
     ) -> None:
         self.token = token
         self.port = int(port) if port is not None else None
         self.metrics_port = metrics_port
         self.verbose = verbose
+        self.auto_restart = auto_restart
+        self.check_interval = check_interval
         self._info: TunnelInfo | None = None
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
 
     def run(self) -> TunnelInfo:
         """
@@ -91,6 +149,7 @@ class Tunnel:
         if self._info is not None:
             if self.verbose:
                 self._print(self._info)
+            self._start_watchdog()
             return self._info
         if self.token is None:
             if self.port is None:
@@ -101,11 +160,15 @@ class Tunnel:
             self._info = self._run_named()
         if self.verbose:
             self._print(self._info)
+        self._start_watchdog()
         return self._info
 
     def terminate(self) -> None:
         """
         Stop the running tunnel.
+
+        The watchdog is stopped first, so a deliberate stop never
+        respawns the tunnel.
 
         Raises
         ------
@@ -115,9 +178,125 @@ class Tunnel:
         if self._info is None:
             msg = "no tunnel is running."
             raise ValueError(msg)
+        self._stop_watchdog()
         self._info.process.terminate()
         atexit.unregister(self._info.process.terminate)
         self._info = None
+
+    # -- auto-restart watchdog (daemon thread) -------------------------
+    def _start_watchdog(self) -> None:
+        """Start the auto-restart watchdog thread (idempotent, auto-on)."""
+        if not self.auto_restart:
+            return
+        thread = self._watchdog_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            name="pycloudflared-watchdog",
+            daemon=True,
+        )
+        self._watchdog_thread.start()
+
+    def _stop_watchdog(self) -> None:
+        """Signal the watchdog loop to exit and wait briefly for it."""
+        self._watchdog_stop.set()
+        thread = self._watchdog_thread
+        self._watchdog_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _watchdog_loop(self) -> None:
+        """Periodic tunnel health check; respawns a confirmed-dead tunnel.
+
+        Runs until the stop event is set (by ``terminate()``). A single
+        failing tick never kills the loop — the error is logged and the
+        next tick runs on schedule.
+        """
+        while not self._watchdog_stop.wait(self.check_interval):
+            self._watchdog_tick_safe()
+
+    def _watchdog_tick_safe(self) -> None:
+        """Run one watchdog tick; a failing tick never kills the loop."""
+        try:
+            self._watchdog_tick()
+        except Exception:
+            logger.exception("Tunnel watchdog tick failed")
+
+    def _watchdog_tick(self) -> None:
+        """Check health once; respawn the tunnel when unhealthy."""
+        if self._watchdog_stop.is_set():
+            return
+        healthy, evidence = self._check_health()
+        if healthy:
+            return
+        logger.error(
+            "Cloudflare tunnel unhealthy — restarting (evidence=%s)",
+            evidence,
+        )
+        self._respawn()
+
+    def _check_health(self) -> tuple[bool, str]:
+        """Return (healthy, evidence) for the current tunnel."""
+        info = self._info
+        if info is None:
+            return False, "no tunnel running"
+        exit_code = info.process.poll()
+        if exit_code is not None:
+            return False, f"tunnel process not alive (exit_code={exit_code})"
+        if not info.metrics:
+            return True, "process alive (no metrics URL)"
+        try:
+            ha = _fetch_ha_connections(info.metrics)
+        except (ValueError, OSError) as e:
+            # ValueError: gauge missing; OSError covers URLError/timeout.
+            return False, f"metrics fetch failed: {e}"
+        if ha == 0:
+            return False, "ha_connections=0"
+        return True, f"ha_connections={ha}"
+
+    def _respawn(self) -> bool:
+        """Restart the tunnel with the original start method.
+
+        Retries up to ``_RESPAWN_MAX_ATTEMPTS`` times with exponential
+        backoff. On success ``self._info`` is replaced with the new
+        tunnel; on failure it keeps the old (dead) info so the next
+        tick retries. Returns True on success.
+        """
+        backoff = _RESPAWN_BACKOFF_BASE
+        for attempt in range(1, _RESPAWN_MAX_ATTEMPTS + 1):
+            if self._watchdog_stop.is_set():
+                return False
+            try:
+                if self.token is None:
+                    new_info = self._run_try_cloudflare()
+                else:
+                    new_info = self._run_named()
+            except RuntimeError:
+                logger.exception(
+                    "Cloudflare tunnel restart attempt %d/%d failed",
+                    attempt,
+                    _RESPAWN_MAX_ATTEMPTS,
+                )
+                if attempt < _RESPAWN_MAX_ATTEMPTS:
+                    self._watchdog_stop.wait(min(backoff, _RESPAWN_BACKOFF_CAP))
+                    backoff *= 2
+                continue
+            if self._watchdog_stop.is_set():
+                # Stopped while the new tunnel was starting: clean it
+                # up instead of leaking an untracked cloudflared.
+                new_info.process.terminate()
+                atexit.unregister(new_info.process.terminate)
+                return False
+            old_info = self._info
+            if old_info is not None:
+                atexit.unregister(old_info.process.terminate)
+            self._info = new_info
+            logger.info("Cloudflare tunnel restarted: %s", new_info.tunnel)
+            return True
+        logger.error("Cloudflare tunnel restart failed after retries — still down")
+        return False
 
     # -- try-cloudflare (token=None) ------------------------------------
     def _run_try_cloudflare(self) -> TunnelInfo:
@@ -261,7 +440,7 @@ class Tunnel:
             if registered:
                 lines_after_reg += 1
                 if (self.metrics_port is None or metrics_url) and (
-                    hostname or lines_after_reg >= 5
+                    hostname or lines_after_reg >= _REGISTRATION_EXTRA_LINES
                 ):
                     break
 

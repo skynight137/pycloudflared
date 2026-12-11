@@ -20,7 +20,13 @@ repository = "https://github.com/skynight137/pycloudflared"
 pycloudflared = "pycloudflared.__main__:main"
 
 [dependency-groups]
-dev = ["tomli"]
+dev = ["pytest", "tomli"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests pass dummy tokens and assert on literal call counts — both are
+# false positives for S106 (hardcoded password) and PLR2004 (magic value).
+# S101 (assert) is the pytest style the PT rules require.
+"tests/**" = ["PLR2004", "S101", "S106"]
 
 [build-system]
 requires = ["uv_build"]
